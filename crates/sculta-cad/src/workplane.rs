@@ -222,16 +222,18 @@ fn extract_planar_patches(mesh: &PolyMesh) -> Vec<PlanarPatch> {
         for k in 1..f.verts.len() - 1 {
             let a = mesh.verts[f.verts[k]] - p0;
             let b = mesh.verts[f.verts[k + 1]] - p0;
-            let tri_a = 0.5 * a.cross(b).len();
+            // A fan anchored at a reflex vertex can extend outside a concave
+            // face. Its reversed triangles must subtract from both moments.
+            let tri_a = 0.5 * a.cross(b).dot(n);
             area += tri_a;
-            c += (p0 + mesh.verts[f.verts[k]] + mesh.verts[f.verts[k + 1]]) * (tri_a / 3.0);
+            c += (a + b) * (tri_a / 3.0);
         }
         if area <= 1e-12 {
             continue;
         }
         face_normals[fi] = n;
         face_areas[fi] = area;
-        face_centroids[fi] = c / area;
+        face_centroids[fi] = p0 + c / area;
         face_plane_d[fi] = n.dot(p0);
         is_planar[fi] = true;
     }
