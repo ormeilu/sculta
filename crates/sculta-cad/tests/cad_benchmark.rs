@@ -7,6 +7,9 @@
 //! - #887: Queryable analytic trimmed solid (Ø32/Ø20×8 mm ring exact volume across two mesh
 //!   resolutions + strict analytic STEP export & round-trip)
 
+#[path = "cad_benchmark/plate.rs"]
+mod plate;
+
 use sculta_cad::{
     evaluate_joint_motion, import_step_bytes, place_by_joint, resolve_face_reference,
     solve_sketch, AnalyticSolid, EntityRef, FaceReference, JointFrame, JointKind, JointSpec,
@@ -280,6 +283,7 @@ fn issue_888_end_to_end_mechanical_cad_benchmark_suite() {
         entity: entity.into(),
         anchor: anchor.map(str::to_string),
     };
+    let fixture = plate::fixture();
     let run_plate_sketch = |width: f64| {
         let spec = SketchSpec {
             entities: vec![
@@ -288,7 +292,7 @@ fn issue_888_end_to_end_mechanical_cad_benchmark_suite() {
                     cx: 0.0,
                     cy: 0.0,
                     w: width,
-                    h: 40.0,
+                    h: fixture.unchanged.depth,
                     fixed_center: true,
                     fixed_size: true,
                 },
@@ -327,14 +331,14 @@ fn issue_888_end_to_end_mechanical_cad_benchmark_suite() {
                     name: "end_offset_8mm".into(),
                     a: eref("plate", Some("left")),
                     b: eref("hole_l", None),
-                    value: 8.0,
+                    value: fixture.unchanged.end_offset,
                     signed: true,
                     driving: true,
                 },
                 SketchConstraint::Radius {
                     name: "hole_r_val".into(),
                     circle: "hole_l".into(),
-                    value: 5.0,
+                    value: fixture.unchanged.diameter / 2.0,
                     driving: true,
                 },
                 SketchConstraint::EqualRadius {
@@ -355,12 +359,14 @@ fn issue_888_end_to_end_mechanical_cad_benchmark_suite() {
         };
         solve_sketch(&spec).expect("sketch solve failed")
     };
-    let s60 = run_plate_sketch(60.0);
-    let s80 = run_plate_sketch(80.0);
+    let s60 = run_plate_sketch(fixture.before.width);
+    let s80 = run_plate_sketch(fixture.after.width);
     assert_eq!(s60.status, SketchStatus::FullyConstrained);
     assert_eq!(s80.status, SketchStatus::FullyConstrained);
     assert!((s60.reference_dimensions["ref_pitch"] - 44.0).abs() < 1e-4);
     assert!((s80.reference_dimensions["ref_pitch"] - 64.0).abs() < 1e-4);
+
+    let revisions = fixture.exercise(&s60, &s80);
 
     // Pillar 2: Analytic trimmed solid + strict STEP export + STL/3MF export verification.
     let bracket = AnalyticSolid::box_solid(80.0, 40.0, 8.0)
@@ -396,9 +402,11 @@ fn issue_888_end_to_end_mechanical_cad_benchmark_suite() {
         "sketch_80_pitch_mm": s80.reference_dimensions["ref_pitch"],
         "analytic_step_ready": audit.step_ready,
         "analytic_volume_mm3": audit.exact_volume,
+        "plate_exports": revisions,
         "step_bytes": step.len(),
         "stl_bytes": stl.len(),
         "threemf_bytes": threemf.len(),
     });
+    println!("{report}");
     assert!(report["analytic_step_ready"].as_bool().unwrap());
 }

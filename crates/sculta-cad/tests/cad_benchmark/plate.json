@@ -1,0 +1,11 @@
+{
+  "instruction": "Widen the centred plate from 60 to 80 mm, keeping both mounting holes 8 mm from their respective ends.",
+  "units": "mm",
+  "tolerance": 0.001,
+  "before": {"width": 60, "hole_x": [-22, 22]},
+  "after": {"width": 80, "hole_x": [-32, 32]},
+  "unchanged": {
+    "depth": 30, "thickness": 6, "hole_y": 0, "diameter": 4,
+    "end_offset": 8, "centre": [0,0,0], "axis": [0,0,1]
+  }
+}
