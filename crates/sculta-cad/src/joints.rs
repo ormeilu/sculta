@@ -27,14 +27,19 @@ impl JointFrame {
     fn orthonormal_basis(&self) -> Result<(Vec3, Vec3, Vec3, Vec3)> {
         let o = Vec3::new(self.origin[0], self.origin[1], self.origin[2]);
         let a_raw = Vec3::new(self.axis[0], self.axis[1], self.axis[2]);
-        if a_raw.len_sq() < 1e-18 {
+        if !o.is_finite() || !a_raw.len_sq().is_finite() || a_raw.len_sq() < 1e-18 {
             return Err(CadError::InvalidOption(format!(
-                "joint frame '{}' has zero axis",
+                "joint frame '{}' requires a finite origin and nonzero finite axis",
                 self.name
             )));
         }
         let z = a_raw.normalized();
         let pref = Vec3::new(self.ref_dir[0], self.ref_dir[1], self.ref_dir[2]);
+        if !pref.len_sq().is_finite() {
+            return Err(CadError::InvalidOption(
+                "non-finite joint reference direction".into(),
+            ));
+        }
         let x = sculta_core::analytic::ortho_ref_dir(z, Some(pref));
         let y = z.cross(x).normalized();
         Ok((o, x, y, z))
@@ -48,6 +53,23 @@ pub enum JointKind {
     Rigid,
     Revolute { min_deg: f64, max_deg: f64 },
     Slider { min_dist: f64, max_dist: f64 },
+}
+
+impl JointKind {
+    fn violation(&self, start: f64, end: f64) -> Result<Option<String>> {
+        let (lo, hi) = match *self {
+            Self::Rigid => (0., 0.),
+            Self::Revolute { min_deg, max_deg } => (min_deg, max_deg),
+            Self::Slider { min_dist, max_dist } => (min_dist, max_dist),
+        };
+        if !lo.is_finite() || !hi.is_finite() || lo > hi || !(end - start).is_finite() {
+            return Err(CadError::InvalidOption(
+                "invalid joint range or travel limits".into(),
+            ));
+        }
+        Ok((start.min(end) < lo - 1e-9 || start.max(end) > hi + 1e-9)
+            .then(|| format!("travel [{start}, {end}] exceeds limits [{lo}, {hi}]")))
+    }
 }
 
 /// A named assembly joint constraining `child` to `host`.
@@ -92,10 +114,8 @@ pub fn place_by_joint(
     kind: &JointKind,
     dof_value: f64,
 ) -> Result<PolyMesh> {
-    if !dof_value.is_finite() {
-        return Err(CadError::InvalidOption(
-            "joint DOF value must be finite".into(),
-        ));
+    if let Some(message) = kind.violation(dof_value, dof_value)? {
+        return Err(CadError::InvalidOption(message));
     }
     let (ho, hx, hy, hz) = host.orthonormal_basis()?;
     let (co, cx, cy, cz) = child.orthonormal_basis()?;
@@ -218,58 +238,39 @@ pub fn evaluate_joint_motion(
     clearance_tol: f64,
     bearing_parts: &[String],
 ) -> Result<JointMotionReport> {
-    if !start.is_finite() || !end.is_finite() || !clearance_tol.is_finite() {
+    if !clearance_tol.is_finite() || clearance_tol < 0. {
         return Err(CadError::InvalidOption(
-            "joint sweep start, end, and clearance_tol must be finite".into(),
+            "clearance tolerance must be finite and nonnegative".into(),
         ));
     }
-    let steps = steps.clamp(1, 360);
-
-    // Check travel limits first.
-    let (lo, hi) = (start.min(end), start.max(end));
-    let limit_violation = match joint.kind {
-        JointKind::Rigid => {
-            if lo.abs() > 1e-9 || hi.abs() > 1e-9 {
-                Some(format!(
-                    "rigid joint '{}' cannot travel across [{lo:.2}, {hi:.2}]",
-                    joint.name
-                ))
-            } else {
-                None
-            }
-        }
-        JointKind::Revolute { min_deg, max_deg } => {
-            if lo < min_deg - 1e-9 || hi > max_deg + 1e-9 {
-                Some(format!(
-                    "revolute joint '{}' sweep [{lo:.1}°, {hi:.1}°] exceeds limits [{min_deg:.1}°, {max_deg:.1}°]",
-                    joint.name
-                ))
-            } else {
-                None
-            }
-        }
-        JointKind::Slider { min_dist, max_dist } => {
-            if lo < min_dist - 1e-9 || hi > max_dist + 1e-9 {
-                Some(format!(
-                    "slider joint '{}' sweep [{lo:.3}, {hi:.3}] exceeds limits [{min_dist:.3}, {max_dist:.3}]",
-                    joint.name
-                ))
-            } else {
-                None
-            }
-        }
-    };
-
-    let mut bearing_ignored = Vec::new();
-    let mut active_obstacles: Vec<(&str, &PolyMesh)> = Vec::new();
-    for (name, mesh) in obstacles {
-        if bearing_parts.iter().any(|b| b == name) {
-            bearing_ignored.push(name.clone());
-        } else {
-            active_obstacles.push((name.as_str(), *mesh));
-        }
+    if let Some(message) = joint.kind.violation(start, end)? {
+        return Ok(JointMotionReport {
+            joint: joint.name.clone(),
+            clear: false,
+            limit_exceeded: true,
+            summary: format!("joint '{}': {message}", joint.name),
+            limit_violation: Some(message),
+            steps_evaluated: 0,
+            min_clearance: 0.,
+            worst_value: start,
+            first_failing_value: None,
+            colliding_obstacle: None,
+            bearing_contacts_ignored: Vec::new(),
+        });
     }
-
+    let steps = steps.clamp(1, 360);
+    // A bearing waives the minimum gap, never volumetric interference.
+    let mut bearing_ignored = Vec::new();
+    let pairs: Vec<_> = obstacles
+        .iter()
+        .map(|(name, mesh)| {
+            let bearing = bearing_parts.contains(name);
+            if bearing {
+                bearing_ignored.push(name.clone());
+            }
+            (name.as_str(), *mesh, bearing)
+        })
+        .collect();
     let mut min_clearance = f64::INFINITY;
     let mut worst_value = start;
     let mut first_failing_value: Option<f64> = None;
@@ -279,8 +280,14 @@ pub fn evaluate_joint_motion(
         let t = (i as f64) / (steps as f64);
         let val = start + (end - start) * t;
         let posed = place_by_joint(moving, &joint.host, &joint.child, &joint.kind, val)?;
-        for &(obs_name, obs_mesh) in &active_obstacles {
+        for &(obs_name, obs_mesh, bearing) in &pairs {
             let rep = sculta_core::spatial::clearance(&posed, obs_mesh);
+            if bearing {
+                if !rep.intersecting {
+                    continue;
+                }
+                bearing_ignored.retain(|name| name != obs_name);
+            }
             let c = if rep.intersecting {
                 -1e-3
             } else if rep.flush_contact {
@@ -303,11 +310,8 @@ pub fn evaluate_joint_motion(
         min_clearance = f64::MAX;
     }
 
-    let limit_exceeded = limit_violation.is_some();
-    let clear = !limit_exceeded && first_failing_value.is_none();
-    let summary = if let Some(ref lv) = limit_violation {
-        lv.clone()
-    } else if let (Some(fv), Some(ref obs)) = (first_failing_value, &colliding_obstacle) {
+    let clear = first_failing_value.is_none();
+    let summary = if let (Some(fv), Some(ref obs)) = (first_failing_value, &colliding_obstacle) {
         format!(
             "joint '{}' interferes with '{}' at pose {:.2} (min clearance {:.4} < tol {:.4})",
             joint.name, obs, fv, min_clearance, clearance_tol
@@ -324,8 +328,8 @@ pub fn evaluate_joint_motion(
     Ok(JointMotionReport {
         joint: joint.name.clone(),
         clear,
-        limit_exceeded,
-        limit_violation,
+        limit_exceeded: false,
+        limit_violation: None,
         steps_evaluated: steps + 1,
         min_clearance: if min_clearance == f64::MAX {
             0.0
