@@ -1,5 +1,6 @@
 //! Queryable analytic trimmed solid (planes + cylinders) retained across CSG cuts and STEP export (#887).
 
+use crate::step_import::boundary::Boundary;
 use crate::{CadError, Result};
 use sculta_core::analytic::AnalyticSurface;
 use sculta_core::boolean::{boolean_op, BoolOp};
@@ -7,7 +8,6 @@ use sculta_core::math::Vec3;
 use sculta_core::{PolyMesh, Unit};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::f64::consts::PI;
 
 /// Summary of one exact analytic face retained in an [`AnalyticSolid`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,6 +51,9 @@ pub struct AnalyticAudit {
     pub volume_delta_pct: Option<f64>,
     pub exact_area: f64,
     pub step_ready: bool,
+    /// When present, area fields are mesh estimates and exact volume is unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measurement_error: Option<String>,
 }
 
 /// A solid whose exact analytic surface records (planes and cylinders) are compiled and
@@ -61,6 +64,7 @@ pub struct AnalyticSolid {
     faces: Vec<AnalyticFaceSummary>,
     adjacency: Vec<(u32, u32)>,
     faceted_face_count: usize,
+    boundary: std::result::Result<Boundary, String>,
     exact_volume: Option<f64>,
     exact_area: f64,
 }
@@ -68,7 +72,8 @@ pub struct AnalyticSolid {
 impl AnalyticSolid {
     /// Compile an [`AnalyticSolid`] from a [`PolyMesh`], grouping faces by `(surface_id, same_sense)`,
     /// building the analytic face adjacency graph, and computing exact analytic areas & volume
-    /// when all faces are planar/cylindrical.
+    /// for planar stock and Z-aligned cylindrical bands with horizontal rims.
+    /// Unsupported trims return no exact volume. See the audit for diagnostics.
     pub fn from_mesh(mesh: PolyMesh) -> Result<Self> {
         if mesh.faces.is_empty() {
             return Err(CadError::InvalidGeometry("empty mesh".into()));
@@ -79,7 +84,10 @@ impl AnalyticSolid {
         for (fi, f) in mesh.faces.iter().enumerate() {
             if let Some(sref) = f.surface {
                 if (sref.id as usize) < mesh.surfaces.len() {
-                    groups.entry((sref.id, sref.same_sense)).or_default().push(fi);
+                    groups
+                        .entry((sref.id, sref.same_sense))
+                        .or_default()
+                        .push(fi);
                     continue;
                 }
             }
@@ -111,24 +119,49 @@ impl AnalyticSolid {
 
         // Compute exact analytic face summaries.
         let mut faces = Vec::with_capacity(groups.len());
-        let mut cyl_records: Vec<(Vec3, Vec3, f64, f64, bool)> = Vec::new(); // (origin, axis, r, h, concave)
-        let mut z_planes: Vec<(f64, f64, bool)> = Vec::new(); // (coord, poly_area, is_top)
-
+        let planar = groups
+            .keys()
+            .all(|(sid, _)| matches!(mesh.surfaces[*sid as usize], AnalyticSurface::Plane { .. }));
+        let boundary = if faceted_face_count != 0 {
+            Err(format!(
+                "{faceted_face_count} faces lack surface provenance"
+            ))
+        } else if planar {
+            Err("planar mesh has no valid closed volume".into())
+        } else if groups.keys().any(|(sid, _)| {
+            !matches!(
+                mesh.surfaces[*sid as usize],
+                AnalyticSurface::Plane { .. } | AnalyticSurface::Cylinder { .. }
+            )
+        }) {
+            Err("only planes and axial cylinder bands are supported".into())
+        } else {
+            Boundary::lift(&mesh)
+        };
+        let exact_volume = if planar
+            && faceted_face_count == 0
+            && sculta_core::MeshInvariants::compute(&mesh).is_valid_solid()
+        {
+            Some(mesh.signed_volume().abs())
+        } else {
+            boundary.as_ref().ok().map(Boundary::volume)
+        };
         for ((sid, same_sense), fis) in &groups {
             let surf = mesh.surfaces[*sid as usize];
+            let area = boundary
+                .as_ref()
+                .ok()
+                .and_then(|b| b.area_on(&surf, *same_sense))
+                .unwrap_or_else(|| fis.iter().map(|&i| mesh.face_area(i)).sum());
             match surf {
                 AnalyticSurface::Plane { origin, normal, .. } => {
                     let n = if *same_sense { normal } else { -normal }.normalized();
-                    let poly_area = sum_face_area(&mesh, fis);
-                    if n.z.abs() > 0.9999 {
-                        z_planes.push((origin.z, poly_area, n.z > 0.0));
-                    }
                     faces.push(AnalyticFaceSummary::Plane {
                         surface_id: *sid,
                         origin: [origin.x, origin.y, origin.z],
                         normal: [n.x, n.y, n.z],
                         mesh_face_count: fis.len(),
-                        exact_area: poly_area,
+                        exact_area: area,
                     });
                 }
                 AnalyticSurface::Cylinder {
@@ -152,10 +185,7 @@ impl AnalyticSolid {
                     } else {
                         0.0
                     };
-                    // Exact cylindrical lateral surface area: 2 * pi * r * h (tessellation-independent!).
-                    let exact_cyl_area = 2.0 * PI * radius * h;
                     let concave = !*same_sense;
-                    cyl_records.push((origin, ax, radius, h, concave));
                     faces.push(AnalyticFaceSummary::Cylinder {
                         surface_id: *sid,
                         origin: [origin.x, origin.y, origin.z],
@@ -165,7 +195,7 @@ impl AnalyticSolid {
                         height: h,
                         concave_bore: concave,
                         mesh_face_count: fis.len(),
-                        exact_area: exact_cyl_area,
+                        exact_area: area,
                     });
                 }
                 AnalyticSurface::Cone { .. } => {
@@ -192,81 +222,13 @@ impl AnalyticSolid {
             }
         }
 
-        // Exact analytic volume & planar cap area correction for plane+cylinder solids:
-        // Case A: pure concentric/parallel cylindrical solid or ring (all lateral faces are Z-cylinders + 2 Z-planes).
-        let all_cyls_parallel_z =
-            !cyl_records.is_empty() && cyl_records.iter().all(|c| c.1.z.abs() > 0.9999);
-        let plane_count = faces
-            .iter()
-            .filter(|f| matches!(f, AnalyticFaceSummary::Plane { .. }))
-            .count();
-        let other_count = faces
-            .iter()
-            .filter(|f| matches!(f, AnalyticFaceSummary::OtherAnalytic { .. }))
-            .count();
-
-        let exact_volume = if faceted_face_count == 0 && other_count == 0 {
-            if all_cyls_parallel_z && plane_count == 2 && z_planes.len() == 2 {
-                // Pure cylinder or ring/plate with circular outer boundary and circular bores:
-                // Exact volume = sum( +pi*r^2*h for convex cylinders, -pi*r^2*h for concave bores ).
-                let mut v = 0.0;
-                for &(_, _, r, h, concave) in &cyl_records {
-                    let cv = PI * r * r * h;
-                    if concave {
-                        v -= cv;
-                    } else {
-                        v += cv;
-                    }
-                }
-                if v > 0.0 {
-                    // Also upgrade the top/bottom planar cap exact areas to exact analytic cap area!
-                    let h_span = (z_planes[0].0 - z_planes[1].0).abs().max(1e-12);
-                    let cap_area = v / h_span;
-                    for face in &mut faces {
-                        if let AnalyticFaceSummary::Plane { exact_area, .. } = face {
-                            *exact_area = cap_area;
-                        }
-                    }
-                    Some(v)
-                } else {
-                    None
-                }
-            } else if cyl_records.is_empty() {
-                // Pure planar polyhedron: polyhedral volume is already exact!
-                Some(sculta_core::MeshInvariants::compute(&mesh).volume)
-            } else {
-                // Box/prism with cylindrical bores: compute exact stock volume from bounding box
-                // (when outer planes are axis-aligned) minus exact bore cylinder volumes.
-                let all_bores = cyl_records.iter().all(|c| c.4);
-                let bb = mesh.aabb();
-                if all_bores && bb.is_valid() && plane_count >= 6 {
-                    let sz = bb.size();
-                    let box_vol = sz.x * sz.y * sz.z;
-                    let bore_vol: f64 = cyl_records.iter().map(|c| PI * c.2 * c.2 * c.3).sum();
-                    if box_vol > bore_vol {
-                        Some(box_vol - bore_vol)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            }
-        } else {
-            None
-        };
-
-        let exact_area: f64 = faces
-            .iter()
-            .map(|f| match f {
-                AnalyticFaceSummary::Plane { exact_area, .. }
-                | AnalyticFaceSummary::Cylinder { exact_area, .. } => *exact_area,
-                AnalyticFaceSummary::OtherAnalytic { .. } => 0.0,
-            })
-            .sum();
-
+        let exact_area = boundary
+            .as_ref()
+            .map(Boundary::area)
+            .unwrap_or_else(|_| (0..mesh.faces.len()).map(|i| mesh.face_area(i)).sum());
         Ok(Self {
             mesh,
+            boundary,
             faces,
             adjacency,
             faceted_face_count,
@@ -290,9 +252,7 @@ impl AnalyticSolid {
     /// Create an exact analytic axis-aligned box centered at the origin.
     pub fn box_solid(sx: f64, sy: f64, sz: f64) -> Result<Self> {
         if sx <= 1e-9 || sy <= 1e-9 || sz <= 1e-9 {
-            return Err(CadError::InvalidOption(
-                "box dimensions must be > 0".into(),
-            ));
+            return Err(CadError::InvalidOption("box dimensions must be > 0".into()));
         }
         let mesh = sculta_core::primitives::make_box(sx, sy, sz, 1);
         Self::from_mesh(mesh)
@@ -383,6 +343,14 @@ impl AnalyticSolid {
         self.exact_volume
     }
 
+    /// Retained trim graph for supported curved solids. Planar-only meshes use their native topology.
+    #[must_use]
+    pub fn boundary(&self) -> Option<&Boundary> {
+        self.boundary.as_ref().ok()
+    }
+
+    /// Check `audit_consistency().measurement_error` before relying on this
+    /// value. Outside the supported domain it is a mesh estimate.
     #[must_use]
     pub fn exact_area(&self) -> f64 {
         self.exact_area
@@ -412,6 +380,11 @@ impl AnalyticSolid {
             volume_delta_pct,
             exact_area: self.exact_area,
             step_ready,
+            measurement_error: if self.exact_volume.is_none() {
+                self.boundary.as_ref().err().cloned()
+            } else {
+                None
+            },
         }
     }
 
@@ -442,21 +415,4 @@ impl AnalyticSolid {
         }
         Ok(bytes)
     }
-}
-
-fn sum_face_area(mesh: &PolyMesh, fis: &[usize]) -> f64 {
-    let mut area = 0.0;
-    for &fi in fis {
-        let f = &mesh.faces[fi];
-        if f.verts.len() < 3 {
-            continue;
-        }
-        let p0 = mesh.verts[f.verts[0]];
-        for k in 1..f.verts.len() - 1 {
-            let a = mesh.verts[f.verts[k]] - p0;
-            let b = mesh.verts[f.verts[k + 1]] - p0;
-            area += 0.5 * a.cross(b).len();
-        }
-    }
-    area
 }
