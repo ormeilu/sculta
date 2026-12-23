@@ -11,6 +11,8 @@
 //! - Reconstructed [`sculta_core::Scene`] with named parts, AP214 materials, and [`AnalyticSurface`]
 //!   provenance preserved on tessellated faces.
 
+pub mod boundary;
+
 use crate::nurbs::{eval_bspline_curve_step, NurbsSurface, NurbsTessOptions};
 use crate::{CadError, Result};
 use sculta_core::analytic::{AnalyticSurface, SurfaceRef};
